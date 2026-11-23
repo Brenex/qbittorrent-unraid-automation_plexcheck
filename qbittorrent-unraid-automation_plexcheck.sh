@@ -1,74 +1,439 @@
 #!/bin/bash
+# Unraid User Scripts schedule: 0 3 * * 0,2,4
+# Requires curl, flock, and the existing automation virtual environment.
 
-# Configuration File
-# This script sources environment variables from a separate configuration file
-# for sensitive information like API tokens and external command paths.
+PROJECT_DIR="/mnt/user/scripts/qbittorrent-unraid-automation"
+PYTHON="$PROJECT_DIR/.venv/bin/python3"
+PLEX_URL="http://plex:32400/status/sessions"
+PLEX_TOKEN_FILE="$PROJECT_DIR/.plex-token"
+LOCK_FILE="/run/qbittorrent-unraid-automation.lock"
+MAX_ATTEMPTS=3
+RETRY_DELAY=5
 
-# Determine the directory where the script is located
-SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd -P )"
-CONFIG_FILE="${SCRIPT_DIR}/.env" # Path relative to the script's directory
+# Use the existing ping URL from PROJECT_DIR/.env, or set this environment variable.
+HEALTHCHECKS_URL="${WRAPPER_HEALTHCHECKS_URL:-${HEALTHCHECKS_URL:-}}"
+# Intentional Plex skips are healthy by default. Set to "fail" to alert on them.
+HEALTHCHECKS_SKIP_STATUS="${HEALTHCHECKS_SKIP_STATUS:-success}"
+health_mode="run"
+health_outcome="FAILED"
+health_reason="Wrapper exited before completing its current stage."
+health_endpoint="fail"
+health_stage="startup"
+health_started=$SECONDS
+health_run_id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null)
+work_dir=""
+run_log=""
+status_helper=""
+automation_pid=""
+output_pid=""
 
-# Check if the configuration file exists
-if [ ! -f "${CONFIG_FILE}" ]; then
-    echo "Error: Configuration file '${CONFIG_FILE}' not found!" >&2
-    echo "Please ensure 'config.env' is in the same directory as the script." >&2
-    echo "Set appropriate permissions (e.g., chmod 600 ${CONFIG_FILE})." >&2
+MONITOR_PYTHON="$PYTHON"
+[[ -x $MONITOR_PYTHON ]] || MONITOR_PYTHON=$(command -v python3)
+if [[ -z $HEALTHCHECKS_URL && -x $MONITOR_PYTHON ]]; then
+    HEALTHCHECKS_URL=$("$MONITOR_PYTHON" -I -c '
+import sys
+from dotenv import dotenv_values
+values = dotenv_values(sys.argv[1])
+print(values.get("WRAPPER_HEALTHCHECKS_URL") or values.get("HEALTHCHECKS_URL") or "")
+' "$PROJECT_DIR/.env" 2>/dev/null)
+fi
+
+health_body() {
+    local code=$1
+    HC_MODE="$health_mode" HC_STAGE="$health_stage" HC_OUTCOME="$health_outcome" \
+    HC_REASON="$health_reason" HC_CODE="$code" HC_DURATION="$((SECONDS-health_started))" \
+    HC_RUN_ID="$health_run_id" HC_URL="$HEALTHCHECKS_URL" \
+    "$MONITOR_PYTHON" -I - "$PROJECT_DIR" "$run_log" "$PLEX_TOKEN_FILE" <<'BODY'
+from datetime import datetime
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+
+env = os.environ
+values = list(env.items())
+try:
+    from dotenv import dotenv_values
+    values.extend(dotenv_values(Path(sys.argv[1]) / ".env").items())
+except ImportError:
+    pass
+try:
+    values.append(("PLEX_TOKEN", Path(sys.argv[3]).read_text().strip()))
+except OSError:
+    pass
+output = ""
+if sys.argv[2]:
+    try:
+        with open(sys.argv[2], "rb") as stream:
+            stream.seek(0, 2)
+            stream.seek(max(0, stream.tell() - 64000))
+            output = stream.read(64000).decode("utf-8", errors="replace")
+    except OSError:
+        pass
+errors = [line for line in output.splitlines() if re.search(r"\b(?:ERROR|CRITICAL)\b", line)]
+detail = errors[-1] if errors else "(no automation error line captured)"
+body = (
+    f"Outcome: {env['HC_OUTCOME']}\nReason: {env['HC_REASON']}\n"
+    f"Stage: {env['HC_STAGE']}\nMode: {env['HC_MODE']}\n"
+    f"Host: {socket.gethostname()}\nRun ID: {env['HC_RUN_ID']}\n"
+    f"Time: {datetime.now().astimezone().isoformat(timespec='seconds')}\n"
+    f"Duration: {env['HC_DURATION']} seconds\nExit code: {env['HC_CODE']}\n"
+    f"Latest automation error: {detail}\n\nRecent automation output:\n{output}"
+)
+secrets = {str(v) for k, v in values
+           if v and re.search(r"PASSWORD|PASSKEY|TOKEN|SECRET|WEBHOOK|HEALTHCHECKS_URL|HC_URL", k)}
+for secret in sorted(secrets, key=len, reverse=True):
+    body = body.replace(secret, "[redacted]")
+body = re.sub(r"\b(?:https?|udp)://[^\s'\"<>]+", "[redacted URL]", body)
+body = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", body)
+sys.stdout.buffer.write(body.encode("utf-8")[:95000])
+BODY
+    if (( $? != 0 )); then
+        printf 'Outcome: %s\nReason: %s\nStage: %s\nExit code: %s\n' \
+            "$health_outcome" "$health_reason" "$health_stage" "$code"
+    fi
+}
+
+health_ping() {
+    local suffix=$1 code=$2 url reply
+    if [[ $suffix == start ]]; then
+        local health_outcome="STARTED"
+        local health_reason="Wrapper acquired the lock and is checking recovery and Mover prerequisites."
+    fi
+    [[ -n $HEALTHCHECKS_URL ]] || return 0
+    url="${HEALTHCHECKS_URL%/}"
+    [[ -z $suffix ]] || url+="/$suffix"
+    [[ -z $health_run_id ]] || url+="?rid=$health_run_id"
+    reply=$(health_body "$code" | curl --disable --silent --fail \
+        --connect-timeout 5 --max-time 10 \
+        --header 'Content-Type: text/plain; charset=utf-8' \
+        --data-binary @- "$url")
+    if (( $? != 0 )) || [[ $reply != OK ]]; then
+        printf 'Warning: Healthchecks did not acknowledge the notification.\n' >&2
+    fi
+    return 0
+}
+
+finish() {
+    local code=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if (( code != 0 )) && [[ $health_outcome != SKIPPED ]]; then
+        health_outcome="FAILED"
+    fi
+    health_ping "$health_endpoint" "$code"
+    [[ -z $status_helper ]] || rm -f -- "$status_helper"
+    [[ -z $work_dir ]] || rm -rf -- "$work_dir"
+    return "$code"
+}
+
+interrupted() {
+    local code=$1
+    trap '' HUP INT TERM
+    health_outcome="FAILED"
+    health_reason="Wrapper interrupted by a signal. Check Mover status before recovery."
+    if [[ -n $automation_pid ]]; then
+        kill -TERM "$automation_pid" 2>/dev/null
+        wait "$automation_pid"
+        automation_pid=""
+    fi
+    if [[ -n $output_pid ]]; then
+        wait "$output_pid"
+        output_pid=""
+    fi
+    exit "$code"
+}
+trap finish EXIT
+trap 'interrupted 129' HUP
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
+
+check_only=false
+recover_only=false
+mover_options=()
+case "$#:${1:-}" in
+    # User Scripts passes one empty argument when its argument box is blank.
+    0:|1:) ;;
+    1:--check-only) check_only=true; health_mode="check-only"; health_endpoint="log" ;;
+    1:--dry-run) mover_options+=(--dry-run); health_mode="dry-run"; health_endpoint="log" ;;
+    1:--recover) recover_only=true; mover_options+=(--recover); health_mode="recover" ;;
+    *)
+        health_reason="Invalid wrapper arguments."
+        printf 'Usage: %s [--check-only | --dry-run | --recover]\n' "$0" >&2
+        exit 2
+        ;;
+esac
+
+if [[ $HEALTHCHECKS_SKIP_STATUS != success && $HEALTHCHECKS_SKIP_STATUS != fail ]]; then
+    health_reason="HEALTHCHECKS_SKIP_STATUS must be success or fail."
+    printf 'Error: %s\n' "$health_reason" >&2
+    exit 1
+fi
+if [[ -z $HEALTHCHECKS_URL ]]; then
+    printf 'Warning: Set HEALTHCHECKS_URL in the project .env to enable monitoring.\n' >&2
+fi
+
+check_plex() (
+    local token response_file attempt curl_status http_status active_videos
+
+    if [[ ! -x $PYTHON ]]; then
+        printf 'Error: Python interpreter is unavailable at %s.\n' "$PYTHON" >&2
+        return 1
+    fi
+    if [[ ! -f $PLEX_TOKEN_FILE ]] || ! token=$(<"$PLEX_TOKEN_FILE"); then
+        printf 'Error: Could not read the Plex token from %s.\n' "$PLEX_TOKEN_FILE" >&2
+        return 1
+    fi
+    if [[ -z $token || $token == *$'\n'* || $token == *$'\r'* ]]; then
+        printf 'Error: The Plex token file must contain a single nonempty line.\n' >&2
+        return 1
+    fi
+    if ! response_file=$(mktemp); then
+        printf 'Error: Could not create a temporary file for the Plex response.\n' >&2
+        return 1
+    fi
+    trap 'rm -f -- "$response_file"' EXIT
+
+    for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+        # Supply the token through stdin and keep response bodies out of logs.
+        http_status=$(curl --disable --silent --fail --max-time 5 \
+            --header @- --header 'Accept: application/xml' \
+            --output "$response_file" --write-out '%{http_code}' \
+            "$PLEX_URL" <<< "X-Plex-Token: $token")
+        curl_status=$?
+        if (( curl_status == 0 )) && [[ $http_status == 200 ]]; then
+            break
+        fi
+
+        printf 'Plex request failed on attempt %s/%s (curl %s, HTTP %s).\n' \
+            "$attempt" "$MAX_ATTEMPTS" "$curl_status" "${http_status:-unavailable}" >&2
+        if (( attempt == MAX_ATTEMPTS )); then
+            return 1
+        fi
+        # Retry transport failures, timeouts, rate limits, and server errors.
+        # Other HTTP responses, including rejected credentials, block the run.
+        if (( curl_status == 0 || curl_status == 22 )) &&
+           [[ $http_status != 408 && $http_status != 429 && $http_status != 5?? ]]; then
+            return 1
+        fi
+        sleep "$RETRY_DELAY"
+    done
+
+    if ! active_videos=$("$PYTHON" -I -c '
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.stdin.buffer).getroot()
+if root.tag != "MediaContainer" or int(root.get("size", "-1")) != len(root):
+    sys.exit(1)
+print(sum(child.tag == "Video" for child in root))
+' < "$response_file" 2>/dev/null); then
+        printf 'Error: Plex returned an invalid sessions document.\n' >&2
+        return 1
+    fi
+
+    if (( active_videos > 0 )); then
+        printf 'Active Plex video sessions: %s.\n' "$active_videos"
+        return 10
+    fi
+    printf 'Plex has no active video sessions.\n'
+)
+
+if "$check_only"; then
+    health_stage="plex"
+    check_plex
+    plex_status=$?
+    case "$plex_status" in
+        0) health_outcome="SUCCESS"; health_reason="Plex-only check passed." ;;
+        10) health_outcome="SKIPPED"; health_reason="Plex video sessions are active." ;;
+        *) health_reason="Plex check failed. Review the User Scripts output." ;;
+    esac
+    exit "$plex_status"
+fi
+
+health_stage="lock"
+health_reason="Could not open or acquire the wrapper lock."
+
+if ! { exec {lock_fd}>>"$LOCK_FILE"; }; then
+    printf 'Error: Could not open the automation lock at %s.\n' "$LOCK_FILE" >&2
+    exit 1
+fi
+flock --nonblock --conflict-exit-code 200 "$lock_fd"
+case "$?" in
+    0) ;;
+    200)
+        health_outcome="SKIPPED"
+        health_reason="Another wrapper run holds the lock."
+        health_endpoint="log"
+        printf 'Another automation run holds the lock. Skipping.\n'
+        exit 0
+        ;;
+    *)
+        printf 'Error: Could not acquire the automation lock.\n' >&2
+        exit 1
+        ;;
+esac
+
+health_stage="setup"
+health_reason="Automation interpreter is unavailable."
+if [[ $health_mode != dry-run ]]; then
+    health_ping start 0
+fi
+if [[ ! -x $PYTHON ]]; then
+    printf 'Error: Python interpreter is unavailable at %s.\n' "$PYTHON" >&2
     exit 1
 fi
 
-# Source the configuration file to load environment variables
-set -a
-. "${CONFIG_FILE}"
-set +a
-
-# Verify essential variables are set
-if [ -z "${PLEX_IP}" ] || [ -z "${PLEX_PORT}" ] || [ -z "${PLEX_TOKEN}" ] || [ -z "${QBITTORRENT_AUTOMATION_CMD}" ]; then
-    echo "Error: One or more required configuration variables (PLEX_IP, PLEX_PORT, PLEX_TOKEN, QBITTORRENT_AUTOMATION_CMD) are not set in ${CONFIG_FILE}." >&2
+health_reason="Could not create the temporary output capture."
+if ! work_dir=$(mktemp -d /tmp/qbt-mover.XXXXXXXX); then
+    printf 'Error: %s\n' "$health_reason" >&2
+    exit 1
+fi
+run_log="$work_dir/output.log"
+if ! mkfifo "$work_dir/output"; then
+    printf 'Error: %s\n' "$health_reason" >&2
+    exit 1
+fi
+health_reason="Could not prepare the Mover status helper."
+if ! status_helper=$(mktemp /tmp/qbt-mover-status.XXXXXXXX); then
+    printf 'Error: Could not create the Mover status helper.\n' >&2
     exit 1
 fi
 
-# Derived Configuration (based on sourced variables)
-PLEX_API_URL="http://${PLEX_IP}:${PLEX_PORT}/status/sessions"
-
-# --- Main Logic ---
-
-# Make a single curl call to fetch Plex sessions
-CURL_FULL_OUTPUT=$(curl -s --max-time 5 -H "X-Plex-Token: ${PLEX_TOKEN}" -H "Accept: application/xml" "${PLEX_API_URL}" 2>&1)
-CURL_EXIT_CODE=$?
-
-# Extract only the XML portion from the full curl output
-PLEX_XML_OUTPUT=$(echo "${CURL_FULL_OUTPUT}" | sed -n '/<?xml/,/<\/MediaContainer>/p')
-
-# Check curl's exit code *first*
-if [ ${CURL_EXIT_CODE} -ne 0 ]; then
-    echo "Error: Failed to fetch Plex sessions. curl exit code: ${CURL_EXIT_CODE}. Check Plex IP/Port/Token and connectivity." >&2
-    echo "--- Full cURL Debug Output ---" >&2
-    echo "${CURL_FULL_OUTPUT}" >&2
-    echo "--- End cURL Debug Output ---" >&2
+# Unraid 7.3.2 tests for a Mover PID file. The Python helper interface
+# uses 0 for idle and 1 for active, the reverse of the native command.
+if ! cat > "$status_helper" <<'HELPER'
+#!/bin/bash
+status_output=$(/usr/local/sbin/mover status 2>&1)
+native_status=$?
+case "$native_status:$status_output" in
+    0:) exit 1 ;;
+    1:) exit 0 ;;
+    *)  exit 2 ;;
+esac
+HELPER
+then
+    printf 'Error: Could not write the Mover status helper.\n' >&2
+    exit 1
+fi
+if ! chmod 700 "$status_helper"; then
+    printf 'Error: Could not make the Mover status helper executable.\n' >&2
     exit 1
 fi
 
-# If curl was successful (exit code 0), then proceed to count streams from the XML
-ACTIVE_STREAMS=$(echo "${PLEX_XML_OUTPUT}" | grep -c '^ *<Video')
+run_automation() {
+    local automation_status output_status
+    # Retain a bounded tail while keeping the original live console output.
+    "$PYTHON" -I -u -c '
+import os
+from pathlib import Path
+import sys
 
-# Trim whitespace from the count, ensure it's treated as a number
-ACTIVE_STREAMS=$(echo "${ACTIVE_STREAMS}" | tr -d '[:space:]')
-ACTIVE_STREAMS=${ACTIVE_STREAMS:-0} # Default to 0 if count is empty or non-numeric
+path = Path(sys.argv[1])
+tail = bytearray(path.read_bytes() if path.exists() else b"")
+while True:
+    data = os.read(0, 8192)
+    if not data:
+        break
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    tail.extend(data)
+    del tail[:-64000]
+path.write_bytes(tail)
+' "$run_log" < "$work_dir/output" {lock_fd}>&- &
+    output_pid=$!
 
-if [ "${ACTIVE_STREAMS}" -gt 0 ]; then
-    echo "Active Plex streams detected: ${ACTIVE_STREAMS}. No action taken."
-else
-    echo "No active Plex streams detected. Running qBittorrent-Unraid automation script."
+    # One wrapper run owns the Healthchecks signals, including recovery.
+    HEALTHCHECKS_URL="" PYTHONUNBUFFERED=1 \
+    "$PYTHON" "$PROJECT_DIR/qbittorrent-unraid-automation.py" mover \
+        "$@" \
+        --cache-mount /mnt/cache \
+        --user-share-mount /mnt/user \
+        --ignore-cache-folders /mnt/cache/appdata,/mnt/cache/system,/mnt/cache/incomplete \
+        --mover-status-command "$status_helper" \
+        --healthchecks-url "" \
+        > "$work_dir/output" 2>&1 {lock_fd}>&- &
+    automation_pid=$!
+    wait "$automation_pid"
+    automation_status=$?
+    automation_pid=""
+    wait "$output_pid"
+    output_status=$?
+    output_pid=""
+    if (( automation_status != 0 )); then
+        printf 'Error: qBittorrent automation exited with status %s.\n' "$automation_status" >&2
+    elif (( output_status != 0 )); then
+        printf 'Error: Could not capture automation output.\n' >&2
+        automation_status=1
+    fi
+    return "$automation_status"
+}
 
-    echo "Executing configured qBittorrent-Unraid automation command."
-    # Use 'eval' or 'bash -c' to execute the command stored in a variable with arguments
-    # 'eval' is simple but can be risky with untrusted input (not an issue here as you control config.env)
-    # 'bash -c' is generally safer for complex commands with quoted arguments
-    bash -c "${QBITTORRENT_AUTOMATION_CMD}"
-    # Alternative with eval (less preferred for general use due to security implications if source is untrusted):
-    # eval "${QBITTORRENT_AUTOMATION_CMD}"
-
-    echo "qBittorrent-mover completed and resumed all paused torrents."
+if "$recover_only"; then
+    health_stage="recovery"
+    health_reason="Manual Mover recovery failed. See the captured output."
+    printf 'Recovering the earlier run. Waiting for verified Mover idle before restoring recorded torrents.\n'
+    run_automation --recover
+    recovery_status=$?
+    if (( recovery_status == 0 )); then
+        health_outcome="SUCCESS"
+        health_reason="Recovery command completed."
+        health_endpoint=""
+    fi
+    exit "$recovery_status"
 fi
 
-exit 0
+# Normal runs restore any pending journal before consulting Plex. The existing
+# Python recovery command verifies Mover idle and exits cleanly with no journal.
+# Dry runs must not resume torrents or modify the recovery record.
+if (( ${#mover_options[@]} == 0 )); then
+    health_stage="recovery"
+    health_reason="Automatic recovery failed. A new move was not started."
+    printf 'Checking for pending Mover recovery.\n'
+    run_automation --recover
+    recovery_status=$?
+    if (( recovery_status != 0 )); then
+        printf 'Recovery did not complete. Stopping before a new Mover run.\n' >&2
+        exit "$recovery_status"
+    fi
+fi
+
+health_stage="plex"
+health_reason="Plex check failed. A new move was not started."
+check_plex > "$work_dir/plex.log" 2>&1
+plex_status=$?
+cat "$work_dir/plex.log"
+cat "$work_dir/plex.log" >> "$run_log"
+case "$plex_status" in
+    0) ;;
+    10)
+        health_outcome="SKIPPED"
+        health_reason="Plex video sessions are active. A new move was not started."
+        if [[ $health_mode == run ]]; then
+            health_endpoint=""
+            [[ $HEALTHCHECKS_SKIP_STATUS == fail ]] && health_endpoint="fail"
+        fi
+        printf 'Skipping qBittorrent automation.\n'
+        exit 0
+        ;;
+    *)
+        printf 'Error: Skipping qBittorrent automation because Plex could not be checked.\n' >&2
+        exit 1
+        ;;
+esac
+
+health_stage="mover"
+health_reason="qBittorrent Mover automation failed. See the captured output."
+printf 'Running qBittorrent automation.\n'
+run_automation "${mover_options[@]}"
+automation_status=$?
+if (( automation_status != 0 )); then
+    exit "$automation_status"
+fi
+health_outcome="SUCCESS"
+health_reason="qBittorrent Mover automation completed successfully."
+health_endpoint=""
+[[ $health_mode == dry-run ]] && health_endpoint="log"
+printf 'qBittorrent automation command completed successfully.\n'
+
