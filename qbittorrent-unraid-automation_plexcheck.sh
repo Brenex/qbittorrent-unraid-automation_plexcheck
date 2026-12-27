@@ -2,11 +2,14 @@
 # Unraid User Scripts schedule: 0 3 * * 0,2,4
 # Requires curl, flock, and the existing automation virtual environment.
 
-PROJECT_DIR="/mnt/user/scripts/qbittorrent-unraid-automation"
+PROJECT_DIR="${PROJECT_DIR:-/mnt/user/scripts/qbittorrent-unraid-automation}"
 PYTHON="$PROJECT_DIR/.venv/bin/python3"
-PLEX_URL="http://plex:32400/status/sessions"
-PLEX_TOKEN_FILE="$PROJECT_DIR/.plex-token"
-LOCK_FILE="/run/qbittorrent-unraid-automation.lock"
+PLEX_URL="${PLEX_URL:-http://plex:32400/status/sessions}"
+PLEX_TOKEN_FILE="${PLEX_TOKEN_FILE:-$PROJECT_DIR/.plex-token}"
+LOCK_FILE="${LOCK_FILE:-/run/qbittorrent-unraid-automation.lock}"
+CACHE_MOUNT="${CACHE_MOUNT:-/mnt/cache}"
+USER_SHARE_MOUNT="${USER_SHARE_MOUNT:-/mnt/user}"
+IGNORE_CACHE_FOLDERS="${IGNORE_CACHE_FOLDERS:-/mnt/cache/appdata,/mnt/cache/system,/mnt/cache/incomplete}"
 MAX_ATTEMPTS=3
 RETRY_DELAY=5
 
@@ -24,26 +27,91 @@ health_run_id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null)
 work_dir=""
 run_log=""
 status_helper=""
+fifo_fd=""
 automation_pid=""
 output_pid=""
 
+read_dotenv_url() {
+    local env_file=$1 line key val hc_url="" wrapper_url=""
+    [[ -r $env_file ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?(WRAPPER_HEALTHCHECKS_URL|HEALTHCHECKS_URL)[[:space:]]*=(.*)$ ]] || continue
+        key=${BASH_REMATCH[2]}
+        val=${BASH_REMATCH[3]}
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if [[ $val =~ ^\"([^\"]*)\"([[:space:]]*(#.*)?)?$ ]]; then
+            val=${BASH_REMATCH[1]}
+        elif [[ $val =~ ^\'([^\']*)\'([[:space:]]*(#.*)?)?$ ]]; then
+            val=${BASH_REMATCH[1]}
+        else
+            val=${val%%[[:space:]]#*}
+            val="${val%"${val##*[![:space:]]}"}"
+        fi
+        if [[ $key == WRAPPER_HEALTHCHECKS_URL ]]; then
+            wrapper_url=$val
+        else
+            hc_url=$val
+        fi
+    done < "$env_file"
+    printf '%s' "${wrapper_url:-$hc_url}"
+}
+
 MONITOR_PYTHON="$PYTHON"
-[[ -x $MONITOR_PYTHON ]] || MONITOR_PYTHON=$(command -v python3)
+[[ -x $MONITOR_PYTHON ]] || MONITOR_PYTHON=$(command -v python3 || true)
 if [[ -z $HEALTHCHECKS_URL && -x $MONITOR_PYTHON ]]; then
     HEALTHCHECKS_URL=$("$MONITOR_PYTHON" -I -c '
+from pathlib import Path
 import sys
-from dotenv import dotenv_values
-values = dotenv_values(sys.argv[1])
+
+def parse_dotenv(path):
+    result = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if val[:1] in ("'\''", "\""):
+            quote = val[0]
+            end = val.find(quote, 1)
+            if end != -1:
+                val = val[1:end]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        if key:
+            result[key] = val
+    return result
+
+try:
+    from dotenv import dotenv_values
+    values = dotenv_values(sys.argv[1])
+except ImportError:
+    values = parse_dotenv(sys.argv[1])
 print(values.get("WRAPPER_HEALTHCHECKS_URL") or values.get("HEALTHCHECKS_URL") or "")
 ' "$PROJECT_DIR/.env" 2>/dev/null)
 fi
+if [[ -z $HEALTHCHECKS_URL ]]; then
+    HEALTHCHECKS_URL=$(read_dotenv_url "$PROJECT_DIR/.env" 2>/dev/null || true)
+fi
 
 health_body() {
-    local code=$1
-    HC_MODE="$health_mode" HC_STAGE="$health_stage" HC_OUTCOME="$health_outcome" \
-    HC_REASON="$health_reason" HC_CODE="$code" HC_DURATION="$((SECONDS-health_started))" \
-    HC_RUN_ID="$health_run_id" HC_URL="$HEALTHCHECKS_URL" \
-    "$MONITOR_PYTHON" -I - "$PROJECT_DIR" "$run_log" "$PLEX_TOKEN_FILE" <<'BODY'
+    local code=$1 body_status=1
+    if [[ -x $MONITOR_PYTHON ]]; then
+        HC_MODE="$health_mode" HC_STAGE="$health_stage" HC_OUTCOME="$health_outcome" \
+        HC_REASON="$health_reason" HC_CODE="$code" HC_DURATION="$((SECONDS-health_started))" \
+        HC_RUN_ID="$health_run_id" HC_URL="$HEALTHCHECKS_URL" \
+        "$MONITOR_PYTHON" -I - "$PROJECT_DIR" "$run_log" "$PLEX_TOKEN_FILE" <<'BODY'
 from datetime import datetime
 import os
 from pathlib import Path
@@ -51,13 +119,42 @@ import re
 import socket
 import sys
 
+def parse_dotenv(path):
+    result = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if val[:1] in ("'", '"'):
+            quote = val[0]
+            end = val.find(quote, 1)
+            if end != -1:
+                val = val[1:end]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        if key:
+            result[key] = val
+    return result
+
 env = os.environ
 values = list(env.items())
+dotenv_path = Path(sys.argv[1]) / ".env"
 try:
     from dotenv import dotenv_values
-    values.extend(dotenv_values(Path(sys.argv[1]) / ".env").items())
+    values.extend(dotenv_values(dotenv_path).items())
 except ImportError:
-    pass
+    values.extend(parse_dotenv(dotenv_path).items())
 try:
     values.append(("PLEX_TOKEN", Path(sys.argv[3]).read_text().strip()))
 except OSError:
@@ -81,15 +178,23 @@ body = (
     f"Duration: {env['HC_DURATION']} seconds\nExit code: {env['HC_CODE']}\n"
     f"Latest automation error: {detail}\n\nRecent automation output:\n{output}"
 )
-secrets = {str(v) for k, v in values
-           if v and re.search(r"PASSWORD|PASSKEY|TOKEN|SECRET|WEBHOOK|HEALTHCHECKS_URL|HC_URL", k)}
+non_secrets = {"true", "false", "yes", "no", "on", "off", "null", "none"}
+secrets = {
+    text for k, v in values
+    if v is not None
+    and re.search(r"PASSWORD|PASSKEY|TOKEN|SECRET|WEBHOOK|API_KEY|HEALTHCHECKS_URL|HC_URL", k, re.I)
+    for text in (str(v).strip(),)
+    if len(text) >= 4 and text.casefold() not in non_secrets
+}
 for secret in sorted(secrets, key=len, reverse=True):
     body = body.replace(secret, "[redacted]")
 body = re.sub(r"\b(?:https?|udp)://[^\s'\"<>]+", "[redacted URL]", body)
 body = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", body)
 sys.stdout.buffer.write(body.encode("utf-8")[:95000])
 BODY
-    if (( $? != 0 )); then
+        body_status=$?
+    fi
+    if (( body_status != 0 )); then
         printf 'Outcome: %s\nReason: %s\nStage: %s\nExit code: %s\n' \
             "$health_outcome" "$health_reason" "$health_stage" "$code"
     fi
@@ -119,6 +224,10 @@ finish() {
     local code=$?
     trap - EXIT
     trap '' HUP INT TERM
+    if [[ -n $fifo_fd ]]; then
+        exec {fifo_fd}>&- 2>/dev/null
+        fifo_fd=""
+    fi
     if (( code != 0 )) && [[ $health_outcome != SKIPPED ]]; then
         health_outcome="FAILED"
     fi
@@ -137,6 +246,10 @@ interrupted() {
         kill -TERM "$automation_pid" 2>/dev/null
         wait "$automation_pid"
         automation_pid=""
+    fi
+    if [[ -n $fifo_fd ]]; then
+        exec {fifo_fd}>&- 2>/dev/null
+        fifo_fd=""
     fi
     if [[ -n $output_pid ]]; then
         wait "$output_pid"
@@ -242,8 +355,17 @@ print(sum(child.tag == "Video" for child in root))
 
 if "$check_only"; then
     health_stage="plex"
-    check_plex
-    plex_status=$?
+    if work_dir=$(mktemp -d /tmp/qbt-mover.XXXXXXXX 2>/dev/null); then
+        run_log="$work_dir/output.log"
+        check_plex > "$work_dir/plex.log" 2>&1
+        plex_status=$?
+        cat "$work_dir/plex.log"
+        cat "$work_dir/plex.log" >> "$run_log"
+    else
+        work_dir=""
+        check_plex
+        plex_status=$?
+    fi
     case "$plex_status" in
         0) health_outcome="SUCCESS"; health_reason="Plex-only check passed." ;;
         10) health_outcome="SKIPPED"; health_reason="Plex video sessions are active." ;;
@@ -301,16 +423,21 @@ if ! status_helper=$(mktemp /tmp/qbt-mover-status.XXXXXXXX); then
     exit 1
 fi
 
-# Unraid 7.3.2 tests for a Mover PID file. The Python helper interface
-# uses 0 for idle and 1 for active, the reverse of the native command.
+# Unraid 7.3.2 tests for a Mover PID file and exits silently (0=running, 1=idle),
+# while other Unraid releases emit text status lines. The Python helper interface
+# uses 0 for idle, 1 for active, and 2 for unrecognized status.
 if ! cat > "$status_helper" <<'HELPER'
 #!/bin/bash
 status_output=$(/usr/local/sbin/mover status 2>&1)
 native_status=$?
-case "$native_status:$status_output" in
-    0:) exit 1 ;;
-    1:) exit 0 ;;
-    *)  exit 2 ;;
+normalized=$(printf '%s\n' "$status_output" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+case "$native_status:$normalized" in
+    0:|[01]:"mover: running"|[01]:"mover: is running"|[01]:"mover: already running"|[01]:"mover is running")
+        exit 1 ;;
+    1:|[01]:"mover: not running"|[01]:"mover is not running"|[01]:"mover: idle")
+        exit 0 ;;
+    *)
+        exit 2 ;;
 esac
 HELPER
 then
@@ -324,6 +451,12 @@ fi
 
 run_automation() {
     local automation_status output_status
+    # Hold the FIFO open read-write in the parent while spawning both ends so
+    # an early signal cannot strand the reader waiting for a writer.
+    if ! exec {fifo_fd}<>"$work_dir/output"; then
+        printf 'Error: Could not open the output capture pipe.\n' >&2
+        return 1
+    fi
     # Retain a bounded tail while keeping the original live console output.
     "$PYTHON" -I -u -c '
 import os
@@ -341,20 +474,22 @@ while True:
     tail.extend(data)
     del tail[:-64000]
 path.write_bytes(tail)
-' "$run_log" < "$work_dir/output" {lock_fd}>&- &
+' "$run_log" < "$work_dir/output" {fifo_fd}>&- {lock_fd}>&- &
     output_pid=$!
 
     # One wrapper run owns the Healthchecks signals, including recovery.
     HEALTHCHECKS_URL="" PYTHONUNBUFFERED=1 \
     "$PYTHON" "$PROJECT_DIR/qbittorrent-unraid-automation.py" mover \
         "$@" \
-        --cache-mount /mnt/cache \
-        --user-share-mount /mnt/user \
-        --ignore-cache-folders /mnt/cache/appdata,/mnt/cache/system,/mnt/cache/incomplete \
+        --cache-mount "$CACHE_MOUNT" \
+        --user-share-mount "$USER_SHARE_MOUNT" \
+        --ignore-cache-folders "$IGNORE_CACHE_FOLDERS" \
         --mover-status-command "$status_helper" \
         --healthchecks-url "" \
-        > "$work_dir/output" 2>&1 {lock_fd}>&- &
+        > "$work_dir/output" 2>&1 {fifo_fd}>&- {lock_fd}>&- &
     automation_pid=$!
+    exec {fifo_fd}>&-
+    fifo_fd=""
     wait "$automation_pid"
     automation_status=$?
     automation_pid=""
