@@ -449,7 +449,7 @@ if ! chmod 700 "$status_helper"; then
     exit 1
 fi
 
-run_automation() {
+run_python_command() {
     local automation_status output_status
     # Hold the FIFO open read-write in the parent while spawning both ends so
     # an early signal cannot strand the reader waiting for a writer.
@@ -477,14 +477,10 @@ path.write_bytes(tail)
 ' "$run_log" < "$work_dir/output" {fifo_fd}>&- {lock_fd}>&- &
     output_pid=$!
 
-    # One wrapper run owns the Healthchecks signals, including recovery.
+    # One wrapper run owns the Healthchecks signals, including recovery and pruning.
     HEALTHCHECKS_URL="" PYTHONUNBUFFERED=1 \
-    "$PYTHON" "$PROJECT_DIR/qbittorrent-unraid-automation.py" mover \
+    "$PYTHON" "$PROJECT_DIR/qbittorrent-unraid-automation.py" \
         "$@" \
-        --cache-mount "$CACHE_MOUNT" \
-        --user-share-mount "$USER_SHARE_MOUNT" \
-        --ignore-cache-folders "$IGNORE_CACHE_FOLDERS" \
-        --mover-status-command "$status_helper" \
         --healthchecks-url "" \
         > "$work_dir/output" 2>&1 {fifo_fd}>&- {lock_fd}>&- &
     automation_pid=$!
@@ -505,11 +501,24 @@ path.write_bytes(tail)
     return "$automation_status"
 }
 
+run_mover_automation() {
+    run_python_command mover \
+        "$@" \
+        --cache-mount "$CACHE_MOUNT" \
+        --user-share-mount "$USER_SHARE_MOUNT" \
+        --ignore-cache-folders "$IGNORE_CACHE_FOLDERS" \
+        --mover-status-command "$status_helper"
+}
+
+run_prune_automation() {
+    run_python_command prune "$@"
+}
+
 if "$recover_only"; then
     health_stage="recovery"
     health_reason="Manual Mover recovery failed. See the captured output."
     printf 'Recovering the earlier run. Waiting for verified Mover idle before restoring recorded torrents.\n'
-    run_automation --recover
+    run_mover_automation --recover
     recovery_status=$?
     if (( recovery_status == 0 )); then
         health_outcome="SUCCESS"
@@ -526,7 +535,7 @@ if (( ${#mover_options[@]} == 0 )); then
     health_stage="recovery"
     health_reason="Automatic recovery failed. A new move was not started."
     printf 'Checking for pending Mover recovery.\n'
-    run_automation --recover
+    run_mover_automation --recover
     recovery_status=$?
     if (( recovery_status != 0 )); then
         printf 'Recovery did not complete. Stopping before a new Mover run.\n' >&2
@@ -544,7 +553,7 @@ case "$plex_status" in
     0) ;;
     10)
         health_outcome="SKIPPED"
-        health_reason="Plex video sessions are active. A new move was not started."
+        health_reason="Plex video sessions are active. Pruning and Mover were not started."
         if [[ $health_mode == run ]]; then
             health_endpoint=""
             [[ $HEALTHCHECKS_SKIP_STATUS == fail ]] && health_endpoint="fail"
@@ -558,17 +567,36 @@ case "$plex_status" in
         ;;
 esac
 
+health_stage="prune"
+if [[ $health_mode == dry-run ]]; then
+    health_reason="qBittorrent prune preview failed. Mover dry run was not started. See the captured output."
+    printf 'Previewing unregistered torrent pruning (dry run).\n'
+    run_prune_automation
+else
+    health_reason="qBittorrent prune failed. Mover was not started. See the captured output."
+    printf 'Pruning unregistered torrents.\n'
+    run_prune_automation --apply --delete-files
+fi
+prune_status=$?
+if (( prune_status != 0 )); then
+    exit "$prune_status"
+fi
+
 health_stage="mover"
 health_reason="qBittorrent Mover automation failed. See the captured output."
-printf 'Running qBittorrent automation.\n'
-run_automation "${mover_options[@]}"
+printf 'Running qBittorrent Mover automation.\n'
+run_mover_automation "${mover_options[@]}"
 automation_status=$?
 if (( automation_status != 0 )); then
     exit "$automation_status"
 fi
 health_outcome="SUCCESS"
-health_reason="qBittorrent Mover automation completed successfully."
-health_endpoint=""
-[[ $health_mode == dry-run ]] && health_endpoint="log"
+if [[ $health_mode == dry-run ]]; then
+    health_reason="qBittorrent prune preview and Mover dry run completed successfully."
+    health_endpoint="log"
+else
+    health_reason="qBittorrent prune and Mover automation completed successfully."
+    health_endpoint=""
+fi
 printf 'qBittorrent automation command completed successfully.\n'
 

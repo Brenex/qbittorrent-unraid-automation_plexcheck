@@ -1,12 +1,13 @@
 # qbittorrent-unraid-automation_plexcheck
 
-An Unraid User Scripts launcher for [`qbittorrent-unraid-automation`](https://github.com/Brenex/qbittorrent-unraid-automation) (`mover` mode). It coordinates crash recovery, Plex active-stream detection, locking, Unraid Mover status translation, and Healthchecks.io monitoring so Mover runs cleanly without interrupting active Plex video streams.
+An Unraid User Scripts launcher for [`qbittorrent-unraid-automation`](https://github.com/Brenex/qbittorrent-unraid-automation). It coordinates crash recovery, Plex active-stream detection, unregistered torrent pruning (`prune --apply --delete-files`), cache-aware Unraid Mover (`mover`), locking, and Healthchecks.io monitoring so maintenance runs cleanly without interrupting active Plex video streams.
 
 ## Features
 
 - **Recovery-First Safety:** On normal runs, invokes `qbittorrent-unraid-automation.py mover --recover` *before* checking Plex so any pending recovery journal from an interrupted Mover run restores torrents even if Plex is busy.
-- **Plex Video Session Check:** Queries Plex `/status/sessions` (with retries on transient network/HTTP errors), strictly validates the XML `MediaContainer` response, and skips Mover if any `<Video>` sessions are active (audio/photo sessions do not block). Fails closed if Plex cannot be reached or verified.
-- **Unified Healthchecks.io Reporting:** Owns the full run lifecycle (`/start`, success, `/fail`, or `/log`) with a single `rid` run ID, streaming live console output while attaching a redacted 64 KB output tail (secrets and URLs stripped).
+- **Plex Video Session Check:** Queries Plex `/status/sessions` (with retries on transient network/HTTP errors), strictly validates the XML `MediaContainer` response, and skips pruning and Mover if any `<Video>` sessions are active (audio/photo sessions do not block). Fails closed if Plex cannot be reached or verified.
+- **Unregistered Torrent Pruning Before Mover:** Once Plex is clear, runs `qbittorrent-unraid-automation.py prune --apply --delete-files` before launching Mover (so unregistered payloads are deleted instead of moved off cache). In `--dry-run` mode, runs read-only `prune` without `--apply` or `--delete-files`.
+- **Unified Healthchecks.io Reporting:** Owns the full run lifecycle (`/start`, success, `/fail`, or `/log`) with a single `rid` run ID across recovery, Plex check, pruning, and Mover, streaming live console output while attaching a redacted 64 KB output tail (secrets and URLs stripped).
 - **Concurrency Locking:** Uses a non-blocking `flock` lockfile (`/run/qbittorrent-unraid-automation.lock`) so overlapping wrapper invocations skip cleanly instead of failing.
 - **Unraid Mover Status Helper:** Generates a temporary `--mover-status-command` helper that bridges both Unraid 7.3.2's silent `/usr/local/sbin/mover status` exit codes (`0` = running, `1` = idle) and text-based status responses to `qbt_mover.py`'s `0` (idle) / `1` (active) / `2` (unknown) interface.
 - **Clean Signal Handling:** Catches `HUP`, `INT`, and `TERM`, forwards `SIGTERM` to the Python automation process so it can safely update its recovery journal, flushes captured output, and sends a failure report.
@@ -21,7 +22,8 @@ An Unraid User Scripts launcher for [`qbittorrent-unraid-automation`](https://gi
 ## Setup
 
 1. **Install `qbittorrent-unraid-automation`:**
-   Set up the main repository at `/mnt/user/scripts/qbittorrent-unraid-automation` with its `.venv` and `.env` (`QB_HOST`, `QB_USER`, `QB_PASSWORD`, and optional `DISCORD_WEBHOOK_URL` / `HEALTHCHECKS_URL`).
+   Set up the main repository at `/mnt/user/scripts/qbittorrent-unraid-automation` with its `.venv` and `.env` (`QB_HOST`, `QB_USER`, `QB_PASSWORD`, `TRACKER_REJECTIONS_JSON`, and optional `DISCORD_WEBHOOK_URL` / `HEALTHCHECKS_URL`).
+   - `TRACKER_REJECTIONS_JSON` is **required** for normal runs because `prune --apply --delete-files` will fail if no rejection rules are configured.
 2. **Create the Plex Token File:**
    Store your `X-Plex-Token` as a single nonempty line (no extra lines or carriage returns) in `$PROJECT_DIR/.plex-token`:
    ```bash
@@ -55,16 +57,16 @@ All defaults match the standard Unraid deployment and can be overridden via envi
 ## Usage
 
 ```bash
-# Normal scheduled run: recover if needed -> check Plex -> run Mover
+# Normal scheduled run: recover if needed -> check Plex -> prune --apply --delete-files -> run Mover
 ./qbittorrent-unraid-automation_plexcheck.sh
 
-# Test Plex connectivity and active video stream count only (no lock, no Mover)
+# Test Plex connectivity and active video stream count only (no lock, no prune, no Mover)
 ./qbittorrent-unraid-automation_plexcheck.sh --check-only
 
-# Preview Mover plan after Plex check (no recovery mutation, no Mover start)
+# Preview prune candidates and Mover plan after Plex check (read-only: no --apply, no Mover start)
 ./qbittorrent-unraid-automation_plexcheck.sh --dry-run
 
-# Manually recover torrents from an interrupted Mover run (bypasses Plex check)
+# Manually recover torrents from an interrupted Mover run (bypasses Plex check and prune)
 ./qbittorrent-unraid-automation_plexcheck.sh --recover
 ```
 
@@ -72,12 +74,12 @@ All defaults match the standard Unraid deployment and can be overridden via envi
 
 ### Mode Behavior & Healthchecks Endpoints
 
-| Mode | Lock | `/start` Ping | Recovery | Plex Check | Mover | Final Healthchecks Endpoint |
-| --- | --- | --- | --- | --- | --- | --- |
-| *(default)* `run` | Yes | Yes | Yes (before Plex) | Yes | Yes (if 0 video streams) | `""` (success/skip), `/fail`, or `/log` (lock contention) |
-| `--check-only` | No | No | No | Yes | No | `/log` |
-| `--dry-run` | Yes | No | No | Yes | `--dry-run` | `/log` |
-| `--recover` | Yes | Yes | Yes | No | No | `""` (success) or `/fail` |
+| Mode | Lock | `/start` Ping | Recovery | Plex Check | Prune | Mover | Final Healthchecks Endpoint |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| *(default)* `run` | Yes | Yes | Yes (before Plex) | Yes | `prune --apply --delete-files` | Yes (if 0 video streams) | `""` (success/skip), `/fail`, or `/log` (lock contention) |
+| `--check-only` | No | No | No | Yes | No | No | `/log` |
+| `--dry-run` | Yes | No | No | Yes | `prune` (read-only) | `--dry-run` | `/log` |
+| `--recover` | Yes | Yes | Yes | No | No | No | `""` (success) or `/fail` |
 
 ### Exit Codes
 
@@ -89,10 +91,10 @@ All defaults match the standard Unraid deployment and can be overridden via envi
 
 ## How It Pairs with `qbittorrent-unraid-automation`
 
-- **`mover` mode only:** This launcher exclusively drives `qbittorrent-unraid-automation.py mover`. Run `audit` and `prune` as separate scheduled jobs with their own Healthchecks URLs.
-- **Two-layer locking:** The wrapper holds `/run/qbittorrent-unraid-automation.lock` to gracefully skip duplicate Mover wrapper runs, while Python holds `<state-dir>/run.lock` across `audit`, `prune`, and `mover`. Avoid scheduling `audit`/`prune` at the exact same time as this launcher, or Python will fail with `"Another job holds the run lock."`
-- **Healthchecks vs. Discord notifications:** The wrapper passes `HEALTHCHECKS_URL=""` and `--healthchecks-url ""` to Python so only the wrapper pings Healthchecks. Discord notifications (`DISCORD_WEBHOOK_URL` and `DISCORD_ATTACH_LOG` in `$PROJECT_DIR/.env`) remain handled by Python. When no recovery journal exists, Python's `mover --recover` exits quietly without sending Discord messages.
-- **Path mapping assumption:** By default, no `--qb-path-map` flag is passed, assuming qBittorrent reports host paths under `/mnt/user/...` or `/mnt/cache/...`. If your qBittorrent container uses different internal mount paths (e.g., `/data`), add `--qb-path-map /data=/mnt/user/data` to the `run_automation` invocation.
+- **`prune` + `mover` sequence:** Because `qbittorrent-unraid-automation.py` treats `prune` and `mover` as separate subcommands, the wrapper invokes them sequentially on each clear run: first `mover --recover` (if needed), then `prune --apply --delete-files` (or read-only `prune` on `--dry-run`), and finally `mover`. If pruning fails, Mover is not started. Run standalone `audit` separately if desired.
+- **Two-layer locking:** The wrapper holds `/run/qbittorrent-unraid-automation.lock` to gracefully skip duplicate wrapper runs, while Python holds `<state-dir>/run.lock` across `audit`, `prune`, and `mover`. Avoid scheduling standalone `audit` jobs at the exact same time as this launcher, or Python will fail with `"Another job holds the run lock."`
+- **Healthchecks vs. Discord notifications:** The wrapper passes `HEALTHCHECKS_URL=""` and `--healthchecks-url ""` to every Python call so only the wrapper pings Healthchecks. Discord notifications (`DISCORD_WEBHOOK_URL` and `DISCORD_ATTACH_LOG` in `$PROJECT_DIR/.env`) remain handled by Python (producing separate `prune` and `mover` embeds when configured). When no recovery journal exists, Python's `mover --recover` exits quietly without sending Discord messages.
+- **Path mapping assumption:** By default, no `--qb-path-map` flag is passed, assuming qBittorrent reports host paths under `/mnt/user/...` or `/mnt/cache/...`. If your qBittorrent container uses different internal mount paths (e.g., `/data`), add `--qb-path-map /data=/mnt/user/data` to `run_mover_automation`.
 
 ## Troubleshooting
 
@@ -106,4 +108,5 @@ All defaults match the standard Unraid deployment and can be overridden via envi
     ./qbittorrent-unraid-automation_plexcheck.sh --check-only
     ```
 - **`Mover status is unrecognized`**: Verify `/usr/local/sbin/mover status` exit code and output on your Unraid version or Mover Tuning plugin; the generated status helper exits `2` on unexpected output to fail safely.
+- **`Configure TRACKER_REJECTIONS_JSON before applying pruning.`**: Set `TRACKER_REJECTIONS_JSON` in `$PROJECT_DIR/.env` with your tracker rejection rules (see the main repo's `.env.example` and `README.md`) before running in normal mode.
 - **`Recovery did not complete. Stopping before a new Mover run.`**: Check whether Mover is still running on Unraid, review the Python logs under `$PROJECT_DIR/logs/`, and run `./qbittorrent-unraid-automation_plexcheck.sh --recover` once Mover is idle.
